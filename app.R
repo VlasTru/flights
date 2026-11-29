@@ -1,30 +1,54 @@
-library(shiny)
 library(httr2)
 library(dplyr)
 library(DBI)
 library(duckdb)
-library(DT)
-ui <- fluidPage(
-    titlePanel("Flights yo"),
-    DT::dataTableOutput("table")
-)
+library(ggplot2)
+library(plotly)
+library(purrr)
 
-# Define server logic required to draw a histogram
-server <- function(input, output) {
+db_path <- "C:/Users/Vlas/Documents/flights.duckdb"
+token  <- Sys.getenv("TRAVELPAYOUTS_TOKEN")
+token
+routes <- tibble(origin = "EVN", destination = "IST")
+months <- format(seq(lubridate::floor_date(Sys.Date(), "month"),
+                     by = "month", length.out = 6), "%Y-%m")
+polled_at <- Sys.time()
 
-
-  
-      resp <- request("https://api.travelpayouts.com/aviasales/v3/get_latest_prices?origin=EVN&destination=IST&currency=USD&departure_at=2025-01&token=3b524593b528496317c30f34007c4265")
-      json <- req_perform(resp)
-      resp_body_string(json)
-      data_to_load <- json %>% resp_body_json(simplifyVector = TRUE) %>% as_tibble()
-      con <- dbConnect(duckdb(), dbdir = "flights.duckdb")
-      dbWriteTable(con, "flights", data_to_load, append = TRUE)
-      res <- dbGetQuery(con, "SELECT data.found_at, data.value, currency FROM flights order by data.found_at desc")
-      output$table <- DT::renderDataTable(res)
-      dbDisconnect(con)
-    
+fetch <- function(origin, destination, month) {
+  req <- request("https://api.travelpayouts.com/aviasales/v3/prices_for_dates") |>
+    req_url_query(origin = origin, destination = destination, departure_at = month,
+                  one_way = "true", direct = "false", unique = "false",
+                  sorting = "price", currency = "usd", limit = 1000, page = 1,
+                  token = token) |>
+    req_retry(max_tries = 3) |>
+    req_throttle(rate = 1)                       # 1 request per second
+  resp <- req_perform(req)
+  list(params = paste(origin, destination, month, sep = "|"),
+       body   = resp_body_string(resp))
 }
 
-# Run the application 
-shinyApp(ui = ui, server = server)
+con <- dbConnect(duckdb(), dbdir = db_path)
+on.exit(dbDisconnect(con, shutdown = TRUE))
+
+jobs <- tidyr::expand_grid(routes, month = months)
+results <- pmap(jobs, fetch)
+
+for (r in results) {
+  dbExecute(con, "INSERT INTO raw_responses VALUES (?, 'prices_for_dates', ?, ?)",
+            params = list(polled_at, r$params, r$body))
+  d <- jsonlite::fromJSON(r$body)$data
+  if (length(d) == 0) next
+  rows <- as_tibble(d) |>
+    transmute(polled_at, origin, destination,
+              departure_at = lubridate::ymd_hms(departure_at),
+              airline, flight_number = as.character(flight_number),
+              transfers, duration, price, currency = "USD")
+  duckdb_register(con, "tmp", rows)
+  dbExecute(con, "INSERT OR IGNORE INTO fares SELECT * FROM tmp")
+  duckdb_unregister(con, "tmp")
+}
+
+res <- dbGetQuery(con, "SELECT * FROM fares")
+print(res)
+dbDisconnect(con)
+
