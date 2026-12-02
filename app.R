@@ -27,7 +27,7 @@ fetch <- function(origin, destination, month) {
        body   = resp_body_string(resp))
 }
 
-con <- dbConnect(duckdb(), dbdir = db_path)
+con <- dbConnect(duckdb(), dbdir = "md:flights")
 on.exit(dbDisconnect(con, shutdown = TRUE))
 
 jobs <- tidyr::expand_grid(routes, month = months)
