@@ -1,14 +1,13 @@
 library(httr2)
 library(dplyr)
+library(purrr)
 library(DBI)
 library(duckdb)
-library(ggplot2)
-library(plotly)
-library(purrr)
 
-db_path <- "C:/Users/Vlas/Documents/flights.duckdb"
-token  <- Sys.getenv("TRAVELPAYOUTS_TOKEN")
-token
+token <- Sys.getenv("TRAVELPAYOUTS_TOKEN")
+if (!nzchar(token)) stop("TRAVELPAYOUTS_TOKEN is not set")
+if (!nzchar(Sys.getenv("MOTHERDUCK_TOKEN"))) stop("MOTHERDUCK_TOKEN is not set")
+
 routes <- tibble(origin = "EVN", destination = "IST")
 months <- format(seq(lubridate::floor_date(Sys.Date(), "month"),
                      by = "month", length.out = 6), "%Y-%m")
@@ -21,18 +20,18 @@ fetch <- function(origin, destination, month) {
                   sorting = "price", currency = "usd", limit = 1000, page = 1,
                   token = token) |>
     req_retry(max_tries = 3) |>
-    req_throttle(rate = 1)                       # 1 request per second
+    req_throttle(rate = 1)
   resp <- req_perform(req)
   list(params = paste(origin, destination, month, sep = "|"),
        body   = resp_body_string(resp))
 }
 
 con <- dbConnect(duckdb(), dbdir = "md:flights")
-on.exit(dbDisconnect(con, shutdown = TRUE))
 
 jobs <- tidyr::expand_grid(routes, month = months)
 results <- pmap(jobs, fetch)
 
+n_rows <- 0
 for (r in results) {
   dbExecute(con, "INSERT INTO raw_responses VALUES (?, 'prices_for_dates', ?, ?)",
             params = list(polled_at, r$params, r$body))
@@ -46,9 +45,8 @@ for (r in results) {
   duckdb_register(con, "tmp", rows)
   dbExecute(con, "INSERT OR IGNORE INTO fares SELECT * FROM tmp")
   duckdb_unregister(con, "tmp")
+  n_rows <- n_rows + nrow(rows)
 }
 
-res <- dbGetQuery(con, "SELECT * FROM fares")
-print(res)
-dbDisconnect(con)
-
+message("Polled at ", polled_at, ": ", n_rows, " fare rows from ", length(results), " requests")
+dbDisconnect(con, shutdown = TRUE)
