@@ -26,7 +26,29 @@ fetch <- function(origin, destination, month) {
        body   = resp_body_string(resp))
 }
 
-con <- dbConnect(duckdb(), dbdir = "md:flights")
+con <- dbConnect(duckdb(shared_home = FALSE), dbdir = "md:flights")
+
+dbExecute(con, "
+  CREATE TABLE IF NOT EXISTS raw_responses (
+    polled_at TIMESTAMPTZ NOT NULL,
+    endpoint  VARCHAR,
+    params    VARCHAR,
+    body      JSON
+  )")
+
+dbExecute(con, "
+  CREATE TABLE IF NOT EXISTS fares (
+    polled_at     TIMESTAMPTZ NOT NULL,
+    origin        VARCHAR,
+    destination   VARCHAR,
+    departure_at  TIMESTAMPTZ,
+    airline       VARCHAR,
+    flight_number VARCHAR,
+    transfers     INTEGER,
+    duration      INTEGER,
+    price         DOUBLE,
+    currency      VARCHAR
+  )")
 
 jobs <- tidyr::expand_grid(routes, month = months)
 results <- pmap(jobs, fetch)
@@ -43,7 +65,7 @@ for (r in results) {
               airline, flight_number = as.character(flight_number),
               transfers, duration, price, currency = "USD")
   duckdb_register(con, "tmp", rows)
-  dbExecute(con, "INSERT OR IGNORE INTO fares SELECT * FROM tmp")
+  dbExecute(con, "INSERT INTO fares BY NAME SELECT DISTINCT * FROM tmp")
   duckdb_unregister(con, "tmp")
   n_rows <- n_rows + nrow(rows)
 }
